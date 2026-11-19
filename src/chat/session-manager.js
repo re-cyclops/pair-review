@@ -485,6 +485,14 @@ class ChatSessionManager extends EventEmitter {
     return this._idleTimeoutMs;
   }
 
+  hasActiveWork() {
+    if (this._closing.size > 0) return true;
+    for (const session of this._sessions.values()) {
+      if (session.starting || session.turnInFlight || session.bridge.isBusy()) return true;
+    }
+    return false;
+  }
+
   /**
    * Start the periodic idle-session sweep. No-op when idle reaping is disabled
    * or the reaper is already running. The timer is unref'd so it never keeps

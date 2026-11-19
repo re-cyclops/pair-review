@@ -136,6 +136,8 @@ router.post('/api/worktrees/create', async (req, res) => {
  *   before - ISO timestamp cursor: return reviews accessed before this time.
  *            For subsequent pages, send the last_accessed_at of the last item
  *            from the previous page. Omit for the initial load.
+ *   select - A comma-separated list of owner/repo:number keys in display order.
+ *            Overrides pagination and never includes unrelated reviews.
  *
  * Response includes:
  *   reviews - Array of review objects with storage_status
@@ -143,15 +145,22 @@ router.post('/api/worktrees/create', async (req, res) => {
  */
 router.get('/api/worktrees/recent', async (req, res) => {
   try {
-    const limit = Math.min(parseInt(req.query.limit) || 10, 50);
-    const before = req.query.before || null;
+    const keys = req.query.select;
+    if (keys !== undefined && (typeof keys !== 'string' ||
+        !keys.split(',').every(key => /^[\w.-]+\/[\w.-]+:[1-9]\d*$/.test(key)))) {
+      return res.status(400).json({ success: false, error: 'Invalid selected PR keys' });
+    }
+    const selected = keys ? [...new Set(keys.toLowerCase().split(','))] : null;
+    const limit = selected?.length ?? Math.min(parseInt(req.query.limit) || 10, 50);
+    const before = selected ? null : req.query.before || null;
     const db = req.app.get('db');
     const config = req.app.get('config') || {};
 
     // Fetch limit + 1 to determine hasMore
     const fetchCount = limit + 1;
 
-    const params = before ? [before, fetchCount] : [fetchCount];
+    const params = selected ? [JSON.stringify(selected), fetchCount]
+      : before ? [before, fetchCount] : [fetchCount];
     const rows = await query(db, `
       SELECT
         pm.id,
@@ -171,10 +180,11 @@ router.get('/api/worktrees/recent', async (req, res) => {
         w.branch,
         (SELECT r.id FROM reviews r WHERE r.pr_number = pm.pr_number AND r.repository = pm.repository COLLATE NOCASE ORDER BY r.updated_at DESC LIMIT 1) as review_id
       FROM pr_metadata pm
+      ${selected ? "JOIN json_each(?) picked ON picked.value = (pm.repository || ':' || pm.pr_number) COLLATE NOCASE" : ''}
       LEFT JOIN worktrees w ON pm.pr_number = w.pr_number AND pm.repository = w.repository COLLATE NOCASE
       WHERE pm.title IS NOT NULL AND pm.title != ''
         ${before ? 'AND pm.last_accessed_at < ?' : ''}
-      ORDER BY pm.last_accessed_at DESC
+      ORDER BY ${selected ? 'picked.key' : 'pm.last_accessed_at DESC'}
       LIMIT ?
     `, params);
 

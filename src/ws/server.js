@@ -1,11 +1,14 @@
 // Copyright 2026 Tim Perkins (tjwp) | SPDX-License-Identifier: Apache-2.0
 const { WebSocketServer } = require('ws');
 const logger = require('../utils/logger');
+const { isLocalBrowserRequest } = require('../utils/local-browser');
 
 const HEARTBEAT_INTERVAL = 30000;
+const WORK_TOPIC = /^(?:analysis|stack-analysis|setup|chat):/;
 
 let wss = null;
 let heartbeatTimer = null;
+let noteWorkActivity = null;
 
 /**
  * Attach a WebSocket server to an existing HTTP server.
@@ -13,11 +16,17 @@ let heartbeatTimer = null;
  * @param {import('http').Server} httpServer
  * @param {Object} [db] - Database instance (unused, kept for signature compatibility)
  * @param {Object} [poolLifecycle] - WorktreePoolLifecycle instance for pool session management
+ * @param {Function} [onActivity] - Refresh the server's idle deadline on user or review activity
  */
-function attachWebSocket(httpServer, db, poolLifecycle) {
+function attachWebSocket(httpServer, db, poolLifecycle, onActivity) {
+  noteWorkActivity = onActivity;
   wss = new WebSocketServer({ noServer: true });
 
   httpServer.on('upgrade', (request, socket, head) => {
+    if (!isLocalBrowserRequest(request)) {
+      socket.destroy();
+      return;
+    }
     const { pathname } = new URL(request.url, `http://${request.headers.host}`);
     if (pathname !== '/ws') {
       socket.destroy();
@@ -50,7 +59,11 @@ function attachWebSocket(httpServer, db, poolLifecycle) {
         return;
       }
 
-      const { action, topic } = msg;
+      const { action, topic } = msg || {};
+      if (action === 'activity') {
+        onActivity?.();
+        return;
+      }
       if (!topic) return;
 
       if (action === 'subscribe') {
@@ -137,6 +150,7 @@ function attachWebSocket(httpServer, db, poolLifecycle) {
  */
 function broadcast(topic, payload) {
   if (!wss) return;
+  if (noteWorkActivity && WORK_TOPIC.test(topic) && payload.reason !== 'idle') noteWorkActivity();
 
   const message = JSON.stringify({ ...payload, topic });
 
@@ -155,6 +169,7 @@ function broadcast(topic, payload) {
  * Close all connections and shut down the WebSocket server.
  */
 function closeAll() {
+  noteWorkActivity = null;
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;

@@ -11,3 +11,9 @@
 # instead of this overlay).
 advisor:
   enabled: false
+
+# A confirmed selector must not spend quota on a different model after an error.
+retry:
+  modelFallback: false
+contextPromotion:
+  enabled: false

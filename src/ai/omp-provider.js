@@ -83,6 +83,7 @@ class OmpProvider extends PiStyleProvider {
 
     // Store config overrides early so _resolveCliModelArgs can use them
     this.configOverrides = configOverrides;
+    this.singleModel = process.env.PAIR_REVIEW_OMP_SINGLE_MODEL === '1';
 
     // Resolve model configuration from built-in definitions and config overrides
     const resolvedModel = model || 'default';
@@ -154,13 +155,13 @@ class OmpProvider extends PiStyleProvider {
     //   REVIEW_CONFIG_OVERLAY_PATH); configOverrides.advisor === true opts in via --advisor.
     // Build args: base args + built-in extra_args + provider extra_args + model extra_args
     // In yolo mode, omit --tools entirely to allow all tools (including edit, write).
-    // `task` is in both modes; only the file-modification tools differ.
+    // Managed launches also disable tasks and automatic repository context files.
     // load_skills (default true): when false, adds --no-skills to suppress skill
     //   auto-discovery.
     const loadSkills = configOverrides.load_skills !== false;
     const sessionArgs = process.env.PAIR_REVIEW_OMP_SESSION ? [] : ['--no-session'];
-    const skillArgs = loadSkills ? [] : ['--no-skills'];
-    const advisorArgs = configOverrides.advisor === true
+    const skillArgs = this.singleModel ? ['--no-skills', '--no-context-files'] : (loadSkills ? [] : ['--no-skills']);
+    const advisorArgs = !this.singleModel && configOverrides.advisor === true
       ? ['--advisor']
       : ['--config', REVIEW_CONFIG_OVERLAY_PATH];
     let baseArgs;
@@ -168,7 +169,8 @@ class OmpProvider extends PiStyleProvider {
       baseArgs = ['-p', '--mode', 'json', ...cliModelArgs, ...sessionArgs,
         ...advisorArgs, ...skillArgs];
     } else {
-      baseArgs = ['-p', '--mode', 'json', ...cliModelArgs, '--tools', 'read,bash,grep,glob,task',
+      const tools = this.singleModel ? 'read,bash,grep,glob' : 'read,bash,grep,glob,task';
+      baseArgs = ['-p', '--mode', 'json', ...cliModelArgs, '--tools', tools,
         ...sessionArgs, ...advisorArgs, ...skillArgs];
     }
     const builtInArgs = builtIn?.extra_args || [];
@@ -221,12 +223,19 @@ class OmpProvider extends PiStyleProvider {
    * @returns {string[]} CLI arguments (e.g., ['--model', 'x'] or [])
    */
   _resolveCliModelArgs(modelId) {
+    // Live full selectors denote the native model, not a Pair Review alias.
+    if (this.singleModel && modelId?.includes('/')) return ['--model', modelId];
     const builtIn = OMP_MODELS.find(m => m.id === modelId);
     const configModel = this.configOverrides?.models?.find(m => m.id === modelId);
     // Shared cli_model ladder (config model > built-in > id); see provider.js.
     const resolvedCliModel = resolveCliModelConfig(builtIn, configModel, modelId);
     if (resolvedCliModel === null) return [];
     return ['--model', resolvedCliModel];
+  }
+
+  // In the managed launcher, extraction must not switch to a different model.
+  getFastTierModel() {
+    return this.singleModel ? this.model : super.getFastTierModel();
   }
 
   /**

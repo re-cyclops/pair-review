@@ -209,10 +209,10 @@ router.post('/api/setup/pr/:owner/:repo/:number', async (req, res) => {
       }
     }
 
-    // If we have stored PR data with a head_sha, pass it to setupPRReview
-    // so it can attempt restore mode (skip GitHub fetch + diff regeneration).
+    // The launcher always fetches the latest PR. An ordinary reopen can
+    // restore saved metadata when a worktree needs to be recreated.
     let restoreMetadata = null;
-    if (existingPR && existingPR.pr_data) {
+    if (req.body?.fresh !== true && existingPR?.pr_data) {
       try {
         const parsed = JSON.parse(existingPR.pr_data);
         if (parsed.head_sha) {

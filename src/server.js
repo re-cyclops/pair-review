@@ -12,10 +12,22 @@ const logger = require('./utils/logger');
 const { attachWebSocket, closeAll: closeAllWS } = require('./ws');
 const { WorktreePoolLifecycle } = require('./git/worktree-pool-lifecycle');
 const { resolveDbPath, computeDbId } = require('./utils/db-identity');
+const { isLocalBrowserRequest } = require('./utils/local-browser');
+const { createIdleShutdown } = require('./utils/idle-shutdown');
+const LOOPBACK = '127.0.0.1';
 
 let db = null;
 let server = null;
 let chatSessionManager = null;
+let idleShutdown = null;
+let shuttingDown = false;
+
+function hasRunningAnalysis(analyses) {
+  for (const analysis of analyses.values()) {
+    if (analysis.status === 'running') return true;
+  }
+  return false;
+}
 
 /**
  * Assemble the GET /health response body. Kept as a standalone factory so the
@@ -32,6 +44,10 @@ function buildHealthPayload(dbId) {
     service: 'pair-review',
     version: require('../package.json').version,
     dbId,
+    dotfilesReviewLaunch: 1,
+    ompProfile: process.env.PAIR_REVIEW_OMP_SINGLE_MODEL === '1'
+      ? process.env.OMP_PROFILE || 'default'
+      : undefined,
     timestamp: new Date().toISOString()
   };
 }
@@ -143,7 +159,7 @@ function findAvailablePort(app, startPort, maxAttempts = 20) {
     let currentPort = startPort;
     
     function tryPort() {
-      const testServer = app.listen(currentPort, (error) => {
+      const testServer = app.listen(currentPort, LOOPBACK, (error) => {
         if (error) {
           testServer.close();
           console.log(`Port ${currentPort} is already in use`);
@@ -292,6 +308,20 @@ async function startServer(sharedDb = null, sharedPoolLifecycle = null, options 
     const app = express();
     
     // Middleware
+    app.use((req, res, next) => {
+      if (!isLocalBrowserRequest(req)) return res.sendStatus(403);
+      if (shuttingDown) return res.sendStatus(503);
+      next();
+    });
+    const idleTimeoutMs = Number(process.env.PAIR_REVIEW_IDLE_TIMEOUT_MS);
+    if (Number.isInteger(idleTimeoutMs) && idleTimeoutMs > 0 && idleTimeoutMs <= 0x7fffffff) {
+      const { activeAnalyses, activeProcesses, activeSetups } = require('./routes/shared');
+      idleShutdown = createIdleShutdown(idleTimeoutMs, () =>
+        activeSetups.size > 0 || activeProcesses.size > 0 ||
+        hasRunningAnalysis(activeAnalyses) || hasRunningAnalysis(stackAnalysisRoutes.activeStackAnalyses) ||
+        chatSessionManager?.hasActiveWork(), () => gracefulShutdown('idle timeout'));
+      app.use(idleShutdown.middleware);
+    }
     app.use(requestLogger);
     app.use(express.json());
 
@@ -558,9 +588,10 @@ async function startServer(sharedDb = null, sharedPoolLifecycle = null, options 
     }
 
     await new Promise((resolve, reject) => {
-      server = app.listen(port, () => {
+      server = app.listen(port, LOOPBACK, () => {
         console.log(`Server running on http://localhost:${port}`);
-        attachWebSocket(server, db, poolLifecycle);
+        attachWebSocket(server, db, poolLifecycle, idleShutdown?.touch);
+        idleShutdown?.start();
         resolve();
       });
 
@@ -608,7 +639,10 @@ async function startServer(sharedDb = null, sharedPoolLifecycle = null, options 
  * Graceful shutdown handler
  */
 async function gracefulShutdown(signal) {
-  console.log('\nServer shutting down...');
+  if (shuttingDown) return;
+  shuttingDown = true;
+  idleShutdown?.stop();
+  console.log(`\nServer shutting down (${signal})...`);
 
   // Close all active chat sessions
   if (chatSessionManager) {
@@ -625,16 +659,13 @@ async function gracefulShutdown(signal) {
 
   if (server) {
     server.close(() => {
-      if (db) {
-        db.close((error) => {
-          if (error) {
-            console.error('Error closing database:', error.message);
-          }
-          process.exit(0);
-        });
-      } else {
-        process.exit(0);
+      try {
+        if (db?.open) db.close();
+      } catch (error) {
+        console.error('Error closing database:', error.message);
+        process.exit(1);
       }
+      process.exit(0);
     });
     
     // Force exit after 5 seconds if graceful shutdown fails

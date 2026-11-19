@@ -802,6 +802,9 @@ class GitWorktreeManager {
 
       // Create git instance for the worktree
       const worktreeGit = this._gitFor(worktreePath);
+      if (await worktreeGit.raw(['status', '--porcelain', '--untracked-files=all'])) {
+        throw new Error(`Worktree has local changes; keep or move them before refreshing: ${worktreePath}`);
+      }
 
       // Resolve which remote points to the PR's base repository (handles forks)
       const remote = await this.resolveRemoteForPR(worktreeGit, prData, prInfo);
@@ -831,12 +834,12 @@ class GitWorktreeManager {
 
       // Checkout to PR head commit
       console.log(`Checking out to PR head ${headSha || fetchedHead.checkoutTarget}...`);
-      await worktreeGit.checkout([fetchedHead.checkoutTarget]);
+      await worktreeGit.checkout(['--no-overwrite-ignore', fetchedHead.checkoutTarget]);
 
       // Verify we're at the correct commit
       const currentCommit = await worktreeGit.revparse(['HEAD']);
       if (headSha && currentCommit.trim() !== headSha) {
-        console.warn(`Warning: Expected commit ${headSha}, but got ${currentCommit.trim()}`);
+        throw new Error(`PR head moved during checkout (expected ${headSha}, got ${currentCommit.trim()}); refresh again`);
       }
 
       console.log(`Worktree updated successfully at ${worktreePath}`);

@@ -1272,6 +1272,8 @@
     hasMore: false
   };
 
+  const launchedSelection = new URLSearchParams(window.location.search).get('select');
+
   /**
    * Fetch and display recent reviews (initial load).
    * Resets pagination state and renders the full table from scratch.
@@ -1297,7 +1299,9 @@
     recentReviewsPagination.hasMore = false;
 
     try {
-      const response = await fetch('/api/worktrees/recent?limit=' + recentReviewsPagination.pageSize);
+      const params = new URLSearchParams({ limit: recentReviewsPagination.pageSize });
+      if (launchedSelection) params.set('select', launchedSelection);
+      const response = await fetch('/api/worktrees/recent?' + params);
 
       if (!response.ok) {
         throw new Error('Failed to fetch recent reviews');
@@ -2506,7 +2510,7 @@
     await loadConfigAndUpdateUI();
 
     // Restore saved tab from localStorage (default: 'pr-tab')
-    const savedTab = localStorage.getItem(TAB_STORAGE_KEY) || 'pr-tab';
+    const savedTab = launchedSelection ? 'pr-tab' : localStorage.getItem(TAB_STORAGE_KEY) || 'pr-tab';
     const tabBar = document.getElementById('unified-tab-bar');
     if (tabBar) {
       const targetBtn = tabBar.querySelector('[data-tab="' + savedTab + '"]');
@@ -2516,6 +2520,8 @@
       }
     }
     focusRestoredTabInput(savedTab);
+    const selectedBanner = document.getElementById('launched-selection');
+    if (launchedSelection && selectedBanner) selectedBanner.hidden = false;
 
     // Always load PR reviews (they show on initial load). This is the only
     // caller that opens the help modal for an empty list.

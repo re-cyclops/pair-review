@@ -56,6 +56,7 @@ describe('OmpProvider', () => {
     // Reset environment for each test
     delete process.env.PAIR_REVIEW_OMP_CMD;
     delete process.env.PAIR_REVIEW_OMP_SESSION;
+    delete process.env.PAIR_REVIEW_OMP_SINGLE_MODEL;
   });
 
   afterEach(() => {
@@ -109,6 +110,16 @@ describe('OmpProvider', () => {
     it('should create instance with specified model', () => {
       const provider = new OmpProvider('some-model');
       expect(provider.model).toBe('some-model');
+    });
+
+    it('keeps the launcher selection for JSON extraction and excludes subagent tools', () => {
+      process.env.PAIR_REVIEW_OMP_SINGLE_MODEL = '1';
+      const model = 'vendor/pinned:high';
+      const provider = new OmpProvider(model);
+      const toolIndex = provider.baseArgs.indexOf('--tools');
+      expect(provider.baseArgs[toolIndex + 1].split(',')).not.toContain('task');
+      const extraction = provider.getExtractionConfig(provider.getFastTierModel()).args;
+      expect(extraction[extraction.indexOf('--model') + 1]).toBe(model);
     });
 
     it('should use default omp command', () => {

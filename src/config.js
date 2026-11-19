@@ -57,7 +57,7 @@ const GRAPHQL_DEFAULT_AREAS = new Set([
 ]);
 const ALLOWED_FEATURE_VALUES = new Set(['graphql', 'rest', 'host']);
 
-const CONFIG_DIR = path.join(os.homedir(), '.pair-review');
+const CONFIG_DIR = process.env.PAIR_REVIEW_HOME || path.join(os.homedir(), '.pair-review');
 const DEFAULT_CHECKOUT_TIMEOUT_MS = 300000;
 const DEFAULT_FETCH_TIMEOUT_MS = 300000;
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
@@ -484,6 +484,12 @@ async function loadConfig() {
     if (error.code !== 'ENOENT') {
       logger.warn(`Could not read global instructions from ${globalInstructionsPath}: ${error.message}`);
     }
+  }
+  if (process.env.PAIR_REVIEW_INSTRUCTIONS) {
+    const sources = JSON.parse(process.env.PAIR_REVIEW_INSTRUCTIONS);
+    const policy = await Promise.all(sources.map(source => fs.readFile(source, 'utf-8')));
+    mergedConfig.globalInstructions = [...policy, mergedConfig.globalInstructions]
+      .map(text => text?.trim()).filter(Boolean).join('\n\n');
   }
 
   return { config: mergedConfig, isFirstRun, layers };

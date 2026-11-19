@@ -28,6 +28,14 @@
       this._hasConnected = false;
     }
 
+    _noteUserActivity(event) {
+      if (!event.isTrusted || this._ws?.readyState !== WebSocket.OPEN) return;
+      const now = performance.now();
+      if (now < (this._nextActivityAt ?? 0)) return;
+      this._nextActivityAt = now + 10000;
+      this._ws.send('{"action":"activity"}');
+    }
+
     /**
      * Open the WebSocket connection. No-op if already connected or connecting.
      */
@@ -151,5 +159,8 @@
   if (typeof window !== 'undefined') {
     window.WSClient = WSClient;
     window.wsClient = new WSClient();
+    for (const type of ['pointerdown', 'keydown', 'wheel']) {
+      window.addEventListener?.(type, (event) => window.wsClient._noteUserActivity(event), { capture: true, passive: true });
+    }
   }
 })();
