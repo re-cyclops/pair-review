@@ -83,16 +83,6 @@ const REGISTRY = [
     editable: true,
     restartRequired: true
   },
-  {
-    key: 'assisted_by_url',
-    label: 'Assisted-by URL',
-    description: 'URL for the "Review assisted by" footer link.',
-    group: 'general',
-    type: 'string',
-    default: 'https://github.com/in-the-loop-labs/pair-review',
-    editable: true,
-    restartRequired: false
-  },
 
   // ---- AI defaults -------------------------------------------------------
   {

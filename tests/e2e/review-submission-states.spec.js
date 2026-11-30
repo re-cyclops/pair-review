@@ -1,11 +1,11 @@
 // Copyright 2026 Tim Perkins (tjwp) | SPDX-License-Identifier: Apache-2.0
 /**
- * E2E Tests: Review Submission — UI States, Draft, Assisted-by
+ * E2E Tests: Review Submission — UI States, Draft, Review Body
  *
  * Tests the review submission flow including:
  * - UI states during submission (loading, disabled buttons, form reset)
  * - Draft review submission behavior
- * - Assisted-by footer toggle functionality
+ * - Submitted review body without automatic attribution
  */
 
 import { test, expect } from './fixtures.js';
@@ -117,109 +117,16 @@ test.describe('Draft Review Submission', () => {
   });
 });
 
-test.describe('Assisted-by Footer Toggle', () => {
-  test('should show assisted-by toggle in modal', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
+test('submits only the review summary even if the old footer preference was enabled', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pair-review-assisted-by', 'true'));
+  await page.goto('/pr/test-owner/test-repo/1');
+  await openReviewModal(page);
 
-    const toggle = page.locator('#assisted-by-toggle');
-    await expect(toggle).toBeVisible();
-
-    // Checkbox is hidden (slide toggle renders via .toggle-switch), but should exist in DOM
-    const checkbox = page.locator('#assisted-by-checkbox');
-    await expect(checkbox).toBeAttached();
-  });
-
-  test('should have toggle checked by default', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
-
-    // Toggle defaults to ON
-    const checkbox = page.locator('#assisted-by-checkbox');
-    await expect(checkbox).toBeChecked();
-
-    // But footer is NOT shown in textarea (only appended on submit)
-    const textarea = page.locator('#review-body-modal');
-    await expect(textarea).toHaveValue('');
-  });
-
-  test('should persist toggle OFF state', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
-
-    // Turn off
-    await page.locator('#assisted-by-toggle').click();
-
-    // Close and reopen
-    await page.locator('#cancel-review-btn').click();
-    await page.waitForSelector('.review-modal-overlay', { state: 'hidden', timeout: 5000 });
-    await openReviewModal(page);
-
-    // Should remember OFF
-    const checkbox = page.locator('#assisted-by-checkbox');
-    await expect(checkbox).not.toBeChecked();
-  });
-
-  test('should include footer in submitted review body when toggle is ON', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
-
-    // Toggle is ON by default
-    const textarea = page.locator('#review-body-modal');
-    await textarea.fill('Great work!');
-
-    // Intercept the submit API call
-    const submitPromise = page.waitForRequest(request =>
-      request.url().includes('/submit-review') && request.method() === 'POST'
-    );
-
-    await page.locator('#submit-review-btn-modal').click();
-
-    const request = await submitPromise;
-    const body = JSON.parse(request.postData());
-    expect(body.body).toContain('Great work!');
-    expect(body.body).toContain('Review assisted by [pair-review]');
-  });
-
-  test('should NOT include footer when toggle is OFF', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
-
-    // Turn off toggle
-    await page.locator('#assisted-by-toggle').click();
-
-    const textarea = page.locator('#review-body-modal');
-    await textarea.fill('No footer please');
-
-    // Intercept the submit API call
-    const submitPromise = page.waitForRequest(request =>
-      request.url().includes('/submit-review') && request.method() === 'POST'
-    );
-
-    await page.locator('#submit-review-btn-modal').click();
-
-    const request = await submitPromise;
-    const body = JSON.parse(request.postData());
-    expect(body.body).toContain('No footer please');
-    expect(body.body).not.toContain('Review assisted by [pair-review]');
-  });
-
-  test('should disable toggle when Draft is selected', async ({ page }) => {
-    await page.goto('/pr/test-owner/test-repo/1');
-    await openReviewModal(page);
-
-    // Toggle should be enabled by default
-    const toggle = page.locator('#assisted-by-toggle');
-    await expect(toggle).not.toHaveClass(/disabled/);
-
-    // Select DRAFT
-    await page.locator('input[value="DRAFT"]').click();
-
-    // Toggle should be disabled
-    await expect(toggle).toHaveClass(/disabled/);
-
-    // Switch back to COMMENT
-    await page.locator('input[value="COMMENT"]').click();
-    await expect(toggle).not.toHaveClass(/disabled/);
-  });
+  await expect(page.getByText('Append pair-review footer', { exact: true })).toHaveCount(0);
+  await page.locator('#review-body-modal').fill('Great work!');
+  const [request] = await Promise.all([
+    page.waitForRequest(request => request.url().endsWith('/submit-review') && request.method() === 'POST'),
+    page.locator('#submit-review-btn-modal').click()
+  ]);
+  expect(request.postDataJSON().body).toBe('Great work!');
 });

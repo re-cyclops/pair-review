@@ -154,7 +154,7 @@ describe('controlHtml — control by type', () => {
   it('string renders a text input with the value and default placeholder', () => {
     const page = createPage();
     const html = page.controlHtml(baseSetting({
-      key: 'assisted_by_url', type: 'string', value: 'https://example.com', default: 'https://default'
+      key: 'example_url', type: 'string', value: 'https://example.com', default: 'https://default'
     }));
     expect(html).toContain('type="text"');
     expect(html).toContain('value="https://example.com"');
@@ -943,7 +943,7 @@ describe('controlHtml — final disables the control', () => {
       .toMatch(/data-role="control"[^>]*disabled/);
     expect(page.controlHtml(baseSetting({ type: 'enum', values: ['a', 'b'], final: true })))
       .toMatch(/<select[^>]*disabled/);
-    expect(page.controlHtml(baseSetting({ key: 'assisted_by_url', type: 'string', final: true })))
+    expect(page.controlHtml(baseSetting({ key: 'example_url', type: 'string', final: true })))
       .toMatch(/data-role="control"[^>]*disabled/);
   });
 
@@ -958,7 +958,7 @@ describe('controlHtml — final disables the control', () => {
   it('non-final controls are not disabled', () => {
     const page = createPage();
     expect(page.controlHtml(baseSetting({ type: 'boolean' }))).not.toContain('disabled');
-    expect(page.controlHtml(baseSetting({ type: 'string', key: 'assisted_by_url' }))).not.toContain('disabled');
+    expect(page.controlHtml(baseSetting({ type: 'string', key: 'example_url' }))).not.toContain('disabled');
   });
 });
 

@@ -74,7 +74,6 @@ function makeModal() {
   modal.createModal();
   modal.setupEventListeners();
   modal.setSubmittingState = vi.fn();
-  modal.restoreAssistedByToggle = vi.fn();
   modal.updateAISummaryLink = vi.fn();
   modal.applyHostName = vi.fn();
   modal.applySubmitButtonIcon = vi.fn();
