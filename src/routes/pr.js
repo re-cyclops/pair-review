@@ -478,6 +478,7 @@ router.get('/api/pr/:owner/:repo/:number', async (req, res) => {
         base_branch: prMetadata.base_branch,
         head_branch: prMetadata.head_branch,
         head_sha: extendedData.head_sha || null,  // Head commit SHA for GitHub API comments
+        base_sha: extendedData.base_sha || null,
         node_id: extendedData.node_id || null,  // GraphQL node ID for review submission
         stack_data: stackData,
         shaAbbrevLength,
@@ -566,6 +567,8 @@ router.get('/api/pr/:owner/:repo/:number', async (req, res) => {
  * Refresh pull request data from GitHub
  */
 router.post('/api/pr/:owner/:repo/:number/refresh', async (req, res) => {
+  let lockedPath;
+  let lockId;
   try {
     const { owner, repo, number } = req.params;
     const prNumber = parseInt(number);
@@ -606,24 +609,31 @@ router.post('/api/pr/:owner/:repo/:number/refresh', async (req, res) => {
       return res.status(500).json({ error: configErr.message });
     }
 
-    // Check if worktree is locked before modifying it
-    const worktreeManagerForLock = new GitWorktreeManager(db);
-    const existingWorktreePath = await worktreeManagerForLock.getWorktreePath({ owner, repo, number: prNumber });
+    const reviewRepo = new ReviewRepository(db);
+    const existingReview = await reviewRepo.getReviewByPR(prNumber, repository);
+    const analysisId = reviewToAnalysisId.get(existingReview?.id);
+    if (activeAnalyses.get(analysisId)?.status === 'running') {
+      return res.status(409).json({ error: 'An analysis is still running for this PR' });
+    }
+
+    // Refreshes from two tabs must not race each other or a stack operation.
+    const worktreeManager = new GitWorktreeManager(db);
+    const existingWorktreePath = await worktreeManager.getWorktreePath({ owner, repo, number: prNumber });
     if (existingWorktreePath) {
-      const lockState = worktreeLock.isLocked(existingWorktreePath);
-      if (lockState.locked) {
+      lockId = uuidv4();
+      if (!worktreeLock.acquire(existingWorktreePath, lockId)) {
         return res.status(409).json({
-          error: 'Worktree is in use by stack analysis',
-          holderId: lockState.holderId
+          error: 'Worktree is in use by another review operation',
+          holderId: worktreeLock.isLocked(existingWorktreePath).holderId
         });
       }
+      lockedPath = existingWorktreePath;
     }
 
     const githubClient = new GitHubClient(binding);
     const prData = await githubClient.fetchPullRequest(owner, repo, prNumber);
 
     // Update worktree with latest changes
-    const worktreeManager = new GitWorktreeManager(db);
     const worktreePath = await worktreeManager.updateWorktree(
       owner,
       repo,
@@ -684,8 +694,7 @@ router.post('/api/pr/:owner/:repo/:number/refresh', async (req, res) => {
 
     // Get or create a review record for this PR
     // The review.id is used for comments to avoid ID collision with local mode
-    const reviewRepo = new ReviewRepository(db);
-    const { review } = await reviewRepo.getOrCreate({ prNumber, repository });
+    const review = existingReview ?? (await reviewRepo.getOrCreate({ prNumber, repository })).review;
 
     // Fetch and return updated PR data (reuse the same structure as GET endpoint)
     const prMetadata = await queryOne(db, `
@@ -792,10 +801,15 @@ router.post('/api/pr/:owner/:repo/:number/refresh', async (req, res) => {
     })().catch((err) => logger.warn(`Background AI kickoff failed for review ${review.id} on refresh: ${err.message}`));
 
   } catch (error) {
+    if (error.code === 'WORKTREE_DIRTY') {
+      return res.status(409).json({ code: error.code, error: error.message });
+    }
     logger.error('Error refreshing PR:', error);
     res.status(500).json({
       error: 'Failed to refresh pull request: ' + error.message
     });
+  } finally {
+    if (lockedPath) worktreeLock.release(lockedPath, lockId);
   }
 });
 
@@ -921,7 +935,7 @@ router.post('/api/pr/:owner/:repo/:number/jobs/:jobKey/start', async (req, res) 
 });
 
 /**
- * Check if PR data is stale (remote has newer commits)
+ * Compare the saved diff's base and head with GitHub and report direct review requests.
  */
 router.get('/api/pr/:owner/:repo/:number/check-stale', async (req, res) => {
   try {
@@ -936,7 +950,6 @@ router.get('/api/pr/:owner/:repo/:number/check-stale', async (req, res) => {
 
     const repository = normalizeRepository(owner, repo);
     const db = req.app.get('db');
-    const config = req.app.get('config');
 
     // Get local PR data from database
     const prMetadata = await queryOne(db, `
@@ -953,7 +966,7 @@ router.get('/api/pr/:owner/:repo/:number/check-stale', async (req, res) => {
       });
     }
 
-    // Extract localHeadSha from the pr_data JSON
+    // Read the saved diff's revisions.
     let localPrData;
     try {
       localPrData = JSON.parse(prMetadata.pr_data);
@@ -986,13 +999,35 @@ router.get('/api/pr/:owner/:repo/:number/check-stale', async (req, res) => {
     const githubClient = new GitHubClient(binding);
     const remotePrData = await githubClient.fetchPullRequest(owner, repo, prNumber);
 
-    const remoteHeadSha = remotePrData.head_sha;
-    const isStale = localHeadSha !== remoteHeadSha;
+    const localBaseSha = localPrData.base_sha ?? null;
+    const remoteHeadSha = remotePrData.head_sha ?? null;
+    const remoteBaseSha = remotePrData.base_sha ?? null;
+    const isStale = remoteHeadSha && remoteBaseSha
+      ? localHeadSha !== remoteHeadSha || localBaseSha !== remoteBaseSha
+      : null;
+
+    let viewerReviewRequested = false;
+    const reviewers = remotePrData.requested_reviewers;
+    if (remotePrData.state === 'open' && !remotePrData.merged && reviewers?.length) {
+      try {
+        const { login } = await githubClient.getAuthenticatedUser();
+        const viewer = login?.toLowerCase();
+        viewerReviewRequested = viewer
+          ? reviewers.some(reviewer => reviewer.toLowerCase() === viewer)
+          : null;
+      } catch {
+        // A repo token can read the PR without identifying a human reviewer.
+        viewerReviewRequested = null;
+      }
+    }
 
     res.json({
       isStale,
       localHeadSha,
       remoteHeadSha,
+      localBaseSha,
+      remoteBaseSha,
+      viewerReviewRequested,
       prState: remotePrData.state,
       merged: remotePrData.merged
     });

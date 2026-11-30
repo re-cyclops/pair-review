@@ -34,6 +34,7 @@ describe('managed server idle shutdown', () => {
       request(idle, '/api/setup/setup-id/status').emit('close');
       request(idle, '/api/analyses/run-id/status').emit('close');
       request(idle, '/api/analyses/stack/stack-id').emit('close');
+      request(idle, '/api/pr/org/repo/1/check-stale').emit('close');
       vi.advanceTimersByTime(FOUR_HOURS / 4 - 1);
       expect(onIdle).not.toHaveBeenCalled();
     }

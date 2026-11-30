@@ -1724,6 +1724,16 @@ describe('GitHubClient', () => {
       expect(result.repository.full_name).toBe('acme/widget');
       expect(result.repository.clone_url).toBeUndefined();
     });
+
+    it('returns only usable logins for direct review requests', async () => {
+      const client = new GitHubClient('test-token');
+      stubPullsGet(client, restPayload({
+        requested_reviewers: [null, { login: 'Alice' }, { login: '' }, { login: 17 }]
+      }));
+
+      const result = await client.fetchPullRequest('acme', 'widget', 7);
+      expect(result.requested_reviewers).toEqual(['Alice']);
+    });
   });
 
   describe('fetchPullRequestFiles', () => {

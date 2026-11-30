@@ -10,6 +10,10 @@
  */
 // Timeout (ms) for stale check — git commands can hang on locked repos
 const STALE_TIMEOUT = 2000;
+const PR_STALE_TIMEOUT = 5000;
+const PR_FRESHNESS_INTERVAL = 60_000;
+const PR_FRESHNESS_RETRY_MIN = 10_000;
+const PR_FRESHNESS_RETRY_MAX = 120_000;
 
 // Review submission route; the fetch interceptor tags it with X-Client-Id
 const SUBMIT_REVIEW_URL = /\/api\/pr\/[^/]+\/[^/]+\/\d+\/submit-review(?:[?#]|$)/;
@@ -288,7 +292,7 @@ class PRManager {
     // open awaits this before reading wrappers so a stale DELETE can't
     // rip the newly-mounted tour's wrapper out from under it.
     this._tourCleanupPending = null;
-    // Cached staleness check promise — shared between on-load and triggerAIAnalysis
+    // Only share checks that are still in flight; a saved result can go stale.
     this._stalenessPromise = null;
     // Unique client ID for self-echo suppression on WebSocket review events.
     // Sent as X-Client-Id header on mutation requests; the server echoes
@@ -1071,8 +1075,7 @@ class PRManager {
       // Listen for review mutation events via WebSocket pub/sub
       this._initReviewEventListeners();
 
-      // Fire-and-forget staleness check — shows badge or auto-refreshes
-      this._stalenessPromise = this._checkStalenessOnLoad(owner, repo, number);
+      void this._checkPRFreshness(true);
 
       // Fire-and-forget external review-comment sync + render.
       // Runs after the diff and user comments have been rendered so the
@@ -2724,7 +2727,10 @@ class PRManager {
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        clearTimeout(this._prFreshnessTimer);
+        return;
+      }
       if (this._dirtyComments) { this._dirtyComments = false; this.loadUserComments(); }
       if (this._dirtyAnalysisStarted) {
         this._dirtyAnalysisStarted = false;
@@ -2750,6 +2756,8 @@ class PRManager {
         this._dirtyContextFiles = false;
         this.loadContextFiles();
       }
+      this._failedAutoRefreshRevision = null;
+      void this._checkPRFreshness();
     });
   }
 
@@ -8453,12 +8461,11 @@ class PRManager {
       }
 
       // Run stale check and settings fetch in parallel to minimize dialog delay.
-      // Reuse the on-load staleness promise if still available, otherwise fetch fresh.
+      // Share an in-flight freshness check, otherwise ask for the current revisions.
       const _tParallel0 = performance.now();
       const staleCheckWithTimeout = this._stalenessPromise
         ? this._stalenessPromise
         : this._fetchStaleness(owner, repo, number);
-      this._stalenessPromise = null; // consume it
 
       // Pass owner+repo to /api/config so has_github_token reflects the
       // repo's actual auth (covers repo-scoped tokens, token_command, and
@@ -8490,8 +8497,8 @@ class PRManager {
         } else if (staleResult.isStale === true) {
           if (window.confirmDialog) {
             const choice = await window.confirmDialog.show({
-              title: 'PR Has New Commits',
-              message: 'This pull request has new commits since you last loaded it. What would you like to do?',
+              title: 'PR Diff Has Changed',
+              message: 'The base or head of this pull request has changed since you last loaded it.',
               confirmText: 'Refresh & Analyze',
               confirmClass: 'btn-primary',
               secondaryText: 'Analyze Anyway',
@@ -8499,7 +8506,7 @@ class PRManager {
             });
 
             if (choice === 'confirm') {
-              await this.refreshPR();
+              if (!await this.refreshPR()) return;
             } else if (choice !== 'secondary') {
               return;
             }
@@ -8613,6 +8620,10 @@ class PRManager {
    */
   async startAnalysis(owner, repo, number, btn, config) {
     try {
+      // Bulk-launch analysis can arrive while the page's first check is refreshing.
+      if (this._stalenessPromise) await this._stalenessPromise;
+      if (this._refreshPromise) await this._refreshPromise;
+
       // Disable button and show starting state
       if (btn) {
         btn.disabled = true;
@@ -8760,48 +8771,68 @@ class PRManager {
 
   // ─── Staleness Badge ────────────────────────────────────────────
 
-  /**
-   * Fire-and-forget staleness check on page load.
-   * If stale and no active session data, silently refreshes.
-   * If stale and session data exists, shows the badge.
-   * Also shows badge variants for closed/merged PRs.
-   * @returns {Promise<Object|null>} The parsed staleness result, or null on failure.
-   */
-  async _checkStalenessOnLoad(owner, repo, number) {
-    try {
-      const result = await this._fetchStaleness(owner, repo, number);
-      if (!result) return null;
-
-      // Show badge for closed/merged PRs regardless of staleness
-      if (result.prState && result.prState !== 'open') {
-        const type = result.merged ? 'merged' : 'closed';
-        this._showStaleBadge(type);
-        return result;
+  _checkPRFreshness(onLoad = false) {
+    if (this._stalenessPromise || !this.currentPR || document.hidden) return this._stalenessPromise;
+    clearTimeout(this._prFreshnessTimer);
+    this._stalenessPromise = this._updatePRFreshness(onLoad).finally(() => {
+      this._stalenessPromise = null;
+      if (!document.hidden && (this._viewerReviewRequested || this._prFreshnessRetryDelay)) {
+        const delay = this._prFreshnessRetryDelay || PR_FRESHNESS_INTERVAL;
+        this._prFreshnessTimer = setTimeout(() => this._checkPRFreshness(), delay);
       }
+    });
+    return this._stalenessPromise;
+  }
 
-      if (result.isStale !== true) return result;
+  async _updatePRFreshness(onLoad) {
+    if (this._refreshPromise) await this._refreshPromise;
+    const { owner, repo, number } = this.currentPR;
+    const result = await this._fetchStaleness(owner, repo, number);
+    const requested = result?.viewerReviewRequested;
+    let retry = requested == null || (requested === true && result.isStale == null);
+    if (typeof requested === 'boolean') this._viewerReviewRequested = requested;
+    const staleRevision = result?.isStale === true
+      ? `${result.remoteBaseSha}:${result.remoteHeadSha}`
+      : null;
 
-      // Stale — decide: silent refresh or show badge
-      const hasData = await this._hasActiveSessionData();
-      if (hasData) {
-        this._showStaleBadge('stale');
-        if (window.chatPanel) {
-          const abbrevLen = this.currentPR?.shaAbbrevLength || 7;
-          const oldSha = result.localHeadSha ? result.localHeadSha.substring(0, abbrevLen) : 'unknown';
-          const newSha = result.remoteHeadSha ? result.remoteHeadSha.substring(0, abbrevLen) : 'unknown';
-          window.chatPanel.queueDiffStateNotification(
-            `PR HEAD has changed (${oldSha} → ${newSha}). The diff has not been refreshed yet.`
+    if (result?.prState && result.prState !== 'open') {
+      this._viewerReviewRequested = false;
+      retry = false;
+      this._showStaleBadge(result.merged ? 'merged' : 'closed');
+    } else if (staleRevision && staleRevision !== this._failedAutoRefreshRevision) {
+      const mayRefresh = requested === true || (onLoad && !await this._hasActiveSessionData());
+      if (mayRefresh && this._canAutoRefreshPR()) {
+        const refreshed = await this.refreshPR({ automatic: true });
+        if (refreshed === true) result.isStale = false;
+        else if (refreshed === false) this._failedAutoRefreshRevision = staleRevision;
+        else if (requested === true) retry = true;
+      } else {
+        this._showStaleBadge('stale', requested
+          ? 'Auto-refresh is waiting for your draft or active review work. Use Refresh PR when ready.'
+          : undefined);
+        if (onLoad) {
+          window.chatPanel?.queueDiffStateNotification(
+            'This PR has changed on GitHub. The diff has not been refreshed yet.'
           );
         }
-      } else {
-        // No user work to protect — refresh silently
-        await this.refreshPR();
       }
-      return result;
-    } catch {
-      // Fail silently — staleness badge is best-effort
-      return null;
+    } else if (result?.isStale === false) {
+      this._failedAutoRefreshRevision = null;
+      this._hideStaleBadge();
+    } else if (!staleRevision && retry) {
+      this._showStaleBadge('unverified');
     }
+    this._prFreshnessRetryDelay = retry
+      ? Math.min((this._prFreshnessRetryDelay || PR_FRESHNESS_RETRY_MIN / 2) * 2, PR_FRESHNESS_RETRY_MAX)
+      : 0;
+    return result;
+  }
+
+  _canAutoRefreshPR() {
+    return !document.hidden && !this.isAnalyzing && !this._tourIsActive() &&
+      !this.currentPR.pendingDraft && this.getSubmittableCommentCount() === 0 &&
+      !window.chatPanel?.isStreaming && !window.ModalDetection?.isModalOpen() &&
+      !document.querySelector('.user-comment-form, .user-comment-edit-form, .file-comment-form');
   }
 
   /**
@@ -8810,15 +8841,19 @@ class PRManager {
    */
   async _fetchStaleness(owner, repo, number) {
     try {
-      const staleAbort = new AbortController();
-      const staleTimer = setTimeout(() => staleAbort.abort(), STALE_TIMEOUT);
       const response = await fetch(
         `/api/pr/${owner}/${repo}/${number}/check-stale`,
-        { signal: staleAbort.signal }
+        { signal: AbortSignal.timeout(PR_STALE_TIMEOUT) }
       );
-      clearTimeout(staleTimer);
       if (!response.ok) return null;
-      return await response.json();
+      const result = await response.json();
+      // The database can be current while this tab still shows an older diff.
+      if (result.isStale === false &&
+          ((result.remoteHeadSha && result.remoteHeadSha !== this.currentPR?.head_sha) ||
+           (result.remoteBaseSha && result.remoteBaseSha !== this.currentPR?.base_sha))) {
+        result.isStale = true;
+      }
+      return result;
     } catch {
       return null;
     }
@@ -8854,7 +8889,7 @@ class PRManager {
 
   /**
    * Show the stale badge with an optional variant class.
-   * @param {'stale'|'closed'|'merged'} type
+   * @param {'stale'|'unverified'|'closed'|'merged'} type
    * @param {string} [title] - Optional custom tooltip text. Falls back to type-specific defaults.
    */
   _showStaleBadge(type, title) {
@@ -8873,6 +8908,9 @@ class PRManager {
       badge.classList.add('pr-closed');
       if (textEl) textEl.textContent = 'CLOSED';
       badge.title = title || 'This PR has been closed';
+    } else if (type === 'unverified') {
+      if (textEl) textEl.textContent = 'UNVERIFIED';
+      badge.title = 'Could not check the current diff on GitHub. Use Refresh PR to retry.';
     } else {
       if (textEl) textEl.textContent = 'STALE';
       badge.title = title || 'PR data is outdated';
@@ -8891,10 +8929,17 @@ class PRManager {
   /**
    * Refresh the PR data
    */
-  async refreshPR() {
+  refreshPR({ automatic = false } = {}) {
+    this._refreshPromise ??= this._refreshPR(automatic).finally(() => {
+      this._refreshPromise = null;
+    });
+    return this._refreshPromise;
+  }
+
+  async _refreshPR(automatic) {
     if (!this.currentPR) {
       console.error('No PR loaded to refresh');
-      return;
+      return false;
     }
 
     const { owner, repo, number } = this.currentPR;
@@ -8905,13 +8950,20 @@ class PRManager {
       refreshBtn.disabled = true;
     }
 
-    // Show loading state in diff container
-    const diffContainer = document.getElementById('diff-container');
-    if (diffContainer) {
-      diffContainer.innerHTML = '<div class="loading">Refreshing pull request...</div>';
+    const scrollRoot = document.querySelector('.diff-view');
+    const scrollTop = scrollRoot ? scrollRoot.scrollTop : window.scrollY;
+    // Leave the visible diff intact if a background refresh fails, but keep
+    // new inline edits from starting while that diff is being replaced.
+    const reviewControls = automatic
+      ? document.querySelectorAll('.main-layout:not([inert]), #split-button-placeholder:not([inert])')
+      : [];
+    for (const element of reviewControls) element.inert = true;
+    if (!automatic) {
+      const diffContainer = document.getElementById('diff-container');
+      if (diffContainer) diffContainer.innerHTML = '<div class="loading">Refreshing pull request...</div>';
     }
 
-    const oldHeadSha = this.currentPR?.head_sha;
+    const { head_sha: oldHeadSha, base_sha: oldBaseSha } = this.currentPR;
 
     try {
       // Call refresh API endpoint to fetch fresh data from GitHub
@@ -8921,7 +8973,12 @@ class PRManager {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Failed to refresh pull request');
+        const message = errorData.error || 'Failed to refresh pull request';
+        if (!automatic) throw new Error(message);
+        this._showStaleBadge('stale', `Automatic refresh failed: ${message}`);
+        const { status } = response;
+        const retryable = status >= 500 || status === 408 || status === 409 || status === 429;
+        return retryable && errorData.code !== 'WORKTREE_DIRTY' ? null : false;
       }
 
       const data = await response.json();
@@ -8930,20 +8987,14 @@ class PRManager {
       if (data.success && data.data) {
         this.currentPR = data.data;
 
-        // Notify chat agent if HEAD SHA changed
-        const newHeadSha = data.data?.head_sha;
-        if (window.chatPanel && oldHeadSha && newHeadSha && oldHeadSha !== newHeadSha) {
-          const abbrevLen = this.currentPR?.shaAbbrevLength || 7;
-          window.chatPanel.queueDiffStateNotification(
-            `PR refreshed. HEAD changed: ${oldHeadSha.substring(0, abbrevLen)} → ${newHeadSha.substring(0, abbrevLen)}.`
-          );
+        if (oldHeadSha !== data.data.head_sha || oldBaseSha !== data.data.base_sha) {
+          window.chatPanel?.queueDiffStateNotification('PR refreshed. The GitHub diff has changed.');
         }
 
         // Sync worktree label to dropdown (may have changed after refresh)
         this._syncWorktreeDropdown(data.data);
 
-        // Save scroll position and expanded state
-        const scrollPosition = window.scrollY;
+        // Preserve the user's expanded folders across the diff update.
         const expandedFolders = new Set(this.expandedFolders);
 
         // Update PR header with fresh data (title, description may have changed)
@@ -8974,18 +9025,27 @@ class PRManager {
 
         // Restore scroll position after a short delay to allow rendering
         setTimeout(() => {
-          window.scrollTo(0, scrollPosition);
+          if (scrollRoot) scrollRoot.scrollTop = scrollTop;
+          else window.scrollTo(0, scrollTop);
         }, 100);
 
         this._hideStaleBadge();
-        this._stalenessPromise = null;
+        this._failedAutoRefreshRevision = null;
 
         console.log('PR refreshed successfully');
+        return true;
       }
+      throw new Error('Refresh returned no PR data');
     } catch (error) {
       console.error('Error refreshing PR:', error);
+      if (automatic) {
+        this._showStaleBadge('stale', `Automatic refresh failed: ${error.message}`);
+        return null; // Transport failures can recover without a new revision.
+      }
       this.showError(error.message);
+      return false;
     } finally {
+      for (const element of reviewControls) element.inert = false;
       if (refreshBtn) {
         refreshBtn.classList.remove('refreshing');
         refreshBtn.disabled = false;

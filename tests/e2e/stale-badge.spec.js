@@ -99,6 +99,113 @@ test.describe('Stale PR Badge', () => {
     expect(refreshCalled).toBe(true);
   });
 
+  test('refreshes a requested review on a base-only change after an open draft is closed', async ({ page }) => {
+    await page.clock.install();
+    let base = 'abc123base';
+    const staleUrl = '**/api/pr/test-owner/test-repo/1/check-stale';
+    const refreshUrl = '**/api/pr/test-owner/test-repo/1/refresh';
+    await page.route(staleUrl, route => route.fulfill({
+      json: {
+        // Simulate another tab refreshing the DB, while this tab has the old diff.
+        isStale: false, prState: 'open', viewerReviewRequested: true,
+        remoteHeadSha: 'def456head', remoteBaseSha: base
+      }
+    }));
+    await page.route('**/api/reviews/*/suggestions/check', route => route.fulfill({
+      json: { hasSuggestions: true, analysisHasRun: true }
+    }));
+    await page.route(/\/api\/reviews\/\d+\/comments(\?|$)/, route => route.fulfill({
+      json: { success: true, comments: [] }
+    }));
+    await page.route(refreshUrl, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      payload.data.base_sha = base;
+      payload.data.title = 'Updated after the base moved';
+      await route.fulfill({ response, json: payload });
+    });
+
+    const initialCheck = page.waitForResponse(staleUrl);
+    await page.goto('/pr/test-owner/test-repo/1');
+    await waitForDiffToRender(page);
+    await initialCheck;
+    await page.locator('.split-button-main').first().click();
+    const reviewBody = page.locator('#review-body-modal');
+    await reviewBody.fill('Unsubmitted review');
+
+    base = 'updated-base';
+    await page.clock.fastForward(60_000);
+    const badge = page.locator('#stale-badge');
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveText(/STALE/);
+    await expect(badge).toHaveAttribute('title', /waiting for your draft/);
+    await expect(reviewBody).toHaveValue('Unsubmitted review');
+    await expect(page.getByText('Updated after the base moved', { exact: true })).toHaveCount(0);
+
+    await page.locator('#cancel-review-btn').click();
+    await page.clock.fastForward(60_000);
+    await expect(page.getByText('Updated after the base moved', { exact: true }).first()).toBeVisible();
+    await expect(badge).toBeHidden();
+  });
+
+  test('keeps the existing diff visible when an automatic refresh is rejected', async ({ page }) => {
+    await page.route('**/api/pr/test-owner/test-repo/1/check-stale', route => route.fulfill({
+      json: { isStale: true, prState: 'open', viewerReviewRequested: true }
+    }));
+    await page.route(/\/api\/reviews\/\d+\/comments(\?|$)/, route => route.fulfill({
+      json: { success: true, comments: [] }
+    }));
+    await page.route('**/api/pr/test-owner/test-repo/1/refresh', route => route.fulfill({
+      status: 409, json: { code: 'WORKTREE_DIRTY', error: 'Worktree has local changes' }
+    }));
+
+    await page.goto('/pr/test-owner/test-repo/1');
+    await expect(page.locator('#stale-badge')).toHaveAttribute('title', /Worktree has local changes/);
+    await waitForDiffToRender(page);
+  });
+
+  test('recovers from a failed first check and temporary refresh failures in the same tab', async ({ page }) => {
+    await page.clock.install();
+    const staleUrl = '**/api/pr/test-owner/test-repo/1/check-stale';
+    const refreshUrl = '**/api/pr/test-owner/test-repo/1/refresh';
+    let checks = 0;
+    let refreshes = 0;
+    await page.route(staleUrl, route => {
+      if (++checks === 1) return route.abort('failed');
+      return route.fulfill({
+        json: { isStale: true, prState: 'open', viewerReviewRequested: true,
+          remoteHeadSha: 'def456head', remoteBaseSha: 'updated-base' }
+      });
+    });
+    await page.route(/\/api\/reviews\/\d+\/comments(\?|$)/, route => route.fulfill({
+      json: { success: true, comments: [] }
+    }));
+    await page.route(refreshUrl, async route => {
+      if (++refreshes === 1) return route.abort('failed');
+      if (refreshes === 2) {
+        return route.fulfill({ status: 503, json: { error: 'GitHub temporarily unavailable' } });
+      }
+      const response = await route.fetch();
+      const payload = await response.json();
+      payload.data.base_sha = 'updated-base';
+      payload.data.title = 'Recovered review';
+      await route.fulfill({ response, json: payload });
+    });
+
+    await page.goto('/pr/test-owner/test-repo/1');
+    const badge = page.locator('#stale-badge');
+    await expect(badge).toBeVisible();
+    await expect(badge).toHaveText(/UNVERIFIED/);
+
+    await page.clock.fastForward(10_100);
+    await expect(badge).toHaveAttribute('title', /Failed to fetch/);
+    await page.clock.fastForward(20_100);
+    await expect(badge).toHaveAttribute('title', /GitHub temporarily unavailable/);
+    await page.clock.fastForward(40_100);
+    await expect(page.getByText('Recovered review', { exact: true }).first()).toBeVisible();
+    await expect(badge).toBeHidden();
+  });
+
   test('shows MERGED badge for merged PR', async ({ page }) => {
     await page.route('**/api/pr/test-owner/test-repo/1/check-stale', route => {
       route.fulfill({

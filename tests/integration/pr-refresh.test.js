@@ -22,6 +22,7 @@ const { GitWorktreeManager } = require('../../src/git/worktree');
 const { GitHubClient } = require('../../src/github/client');
 const configModule = require('../../src/config');
 
+const updateWorktree = GitWorktreeManager.prototype.updateWorktree;
 vi.spyOn(GitWorktreeManager.prototype, 'getWorktreePath').mockResolvedValue('/tmp/worktree/test');
 vi.spyOn(GitWorktreeManager.prototype, 'updateWorktree').mockResolvedValue('/tmp/worktree/test');
 vi.spyOn(GitWorktreeManager.prototype, 'generateUnifiedDiff').mockResolvedValue(
@@ -192,5 +193,81 @@ describe('POST /api/pr/:owner/:repo/:number/refresh kickoffs', () => {
       'has-file.js',
       'has-path.js'
     ]);
+  });
+
+  it.each([
+    ['main moved', 'newbase', 'oldhead', true],
+    ['PR branch moved', 'oldbase', 'newhead', true],
+    ['both revisions match', 'oldbase', 'oldhead', false]
+  ])('checks both diff revisions when %s', async (_case, base_sha, head_sha, isStale) => {
+    GitHubClient.prototype.fetchPullRequest.mockResolvedValueOnce({
+      state: 'open', base_sha, head_sha, requested_reviewers: ['Tester']
+    });
+    const viewer = vi.spyOn(GitHubClient.prototype, 'getAuthenticatedUser')
+      .mockResolvedValue({ login: 'tester' });
+    try {
+      const res = await request(server).get('/api/pr/owner/repo/1/check-stale');
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        isStale, viewerReviewRequested: true, remoteBaseSha: base_sha, remoteHeadSha: head_sha
+      });
+    } finally {
+      viewer.mockRestore();
+    }
+  });
+
+  it.each([
+    ['open', 'someone-else', false],
+    ['closed', 'tester', false],
+    ['open', null, null]
+  ])('does not enable reviewer refresh for state %s and viewer %s', async (state, login, expected) => {
+    GitHubClient.prototype.fetchPullRequest.mockResolvedValueOnce({
+      state, base_sha: 'newbase', head_sha: 'oldhead', requested_reviewers: ['tester']
+    });
+    const viewer = vi.spyOn(GitHubClient.prototype, 'getAuthenticatedUser');
+    if (login) viewer.mockResolvedValue({ login });
+    else viewer.mockRejectedValue(new Error('Identity is unavailable'));
+    try {
+      const res = await request(server).get('/api/pr/owner/repo/1/check-stale');
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ isStale: true, viewerReviewRequested: expected });
+    } finally {
+      viewer.mockRestore();
+    }
+  });
+
+  it('defers refreshing a worktree while its review analysis is running', async () => {
+    const { activeAnalyses, reviewToAnalysisId } = require('../../src/routes/shared');
+    const { id } = db.prepare("SELECT id FROM reviews WHERE pr_number = 1").get();
+    const analysisId = 'active-refresh-test';
+    activeAnalyses.set(analysisId, { status: 'running' });
+    reviewToAnalysisId.set(id, analysisId);
+    try {
+      const response = await request(server).post('/api/pr/owner/repo/1/refresh').send({});
+      expect(response.status).toBe(409);
+      const saved = JSON.parse(db.prepare("SELECT pr_data FROM pr_metadata WHERE pr_number = 1").get().pr_data);
+      expect(saved.head_sha).toBe('oldhead');
+    } finally {
+      activeAnalyses.delete(analysisId);
+      reviewToAnalysisId.delete(id);
+    }
+  });
+
+  it('reports a dirty worktree conflict and leaves the saved revision intact', async () => {
+    const worktreeExists = vi.spyOn(GitWorktreeManager.prototype, 'worktreeExists').mockResolvedValue(true);
+    const git = vi.spyOn(GitWorktreeManager.prototype, '_gitFor').mockReturnValue({
+      raw: async () => ' M unsaved.js'
+    });
+    GitWorktreeManager.prototype.updateWorktree.mockImplementationOnce(updateWorktree);
+    try {
+      const response = await request(server).post('/api/pr/owner/repo/1/refresh').send({});
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: 'WORKTREE_DIRTY', error: expect.stringContaining('local changes') });
+      const saved = JSON.parse(db.prepare("SELECT pr_data FROM pr_metadata WHERE pr_number = 1").get().pr_data);
+      expect(saved.head_sha).toBe('oldhead');
+    } finally {
+      worktreeExists.mockRestore();
+      git.mockRestore();
+    }
   });
 });

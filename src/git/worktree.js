@@ -803,7 +803,9 @@ class GitWorktreeManager {
       // Create git instance for the worktree
       const worktreeGit = this._gitFor(worktreePath);
       if (await worktreeGit.raw(['status', '--porcelain', '--untracked-files=all'])) {
-        throw new Error(`Worktree has local changes; keep or move them before refreshing: ${worktreePath}`);
+        const error = new Error(`Worktree has local changes; keep or move them before refreshing: ${worktreePath}`);
+        error.code = 'WORKTREE_DIRTY';
+        throw error;
       }
 
       // Resolve which remote points to the PR's base repository (handles forks)

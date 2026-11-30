@@ -1,5 +1,5 @@
 // Readiness probes and polling must not keep an unattended server up.
-const PASSIVE_PATH = /^(?:\/health|\/api\/analyses\/stack\/[^/]+|\/api\/(?:setup\/[^/]+|analyses\/[^/]+|reviews\/[^/]+\/analyses)\/status)\/?$/i;
+const PASSIVE_PATH = /^(?:\/health|\/api\/analyses\/stack\/[^/]+|\/api\/pr\/[^/]+\/[^/]+\/\d+\/check-stale|\/api\/(?:setup\/[^/]+|analyses\/[^/]+|reviews\/[^/]+\/analyses)\/status)\/?$/i;
 
 function createIdleShutdown(timeoutMs, hasActiveWork, onIdle) {
   let requests = 0;

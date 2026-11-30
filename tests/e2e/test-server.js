@@ -644,6 +644,7 @@ async function startTestServer(port) {
   app.get('/api/pr/:owner/:repo/:number/check-stale', (req, res) => {
     res.json({
       isStale: false,
+      viewerReviewRequested: false,
       prState: 'open',
       merged: false
     });

@@ -285,6 +285,10 @@ class GitHubClient {
         title: data.title,
         body: data.body || '',
         author: data.user.login,
+        requested_reviewers: Array.isArray(data.requested_reviewers)
+          ? data.requested_reviewers.map(reviewer => reviewer?.login)
+            .filter(login => typeof login === 'string' && login.length > 0)
+          : [],
         state: data.state,
         merged: data.merged || false,
         base_branch: data.base.ref,
