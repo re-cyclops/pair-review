@@ -45,6 +45,7 @@ function buildHealthPayload(dbId) {
     version: require('../package.json').version,
     dbId,
     dotfilesReviewLaunch: 1,
+    ompServiceTiers: true,
     ompProfile: process.env.PAIR_REVIEW_OMP_SINGLE_MODEL === '1'
       ? process.env.OMP_PROFILE || 'default'
       : undefined,

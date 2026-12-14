@@ -2178,6 +2178,11 @@ router.post('/api/pr/:owner/:repo/:number/analyses', async (req, res) => {
     const prNumber = parseInt(number);
 
     const { provider: requestProvider, model: requestModel, tier: requestTier, customInstructions: rawInstructions, skipLevel3: requestSkipLevel3, enabledLevels: requestEnabledLevels, excludePrevious } = req.body || {};
+    const ompServiceTier = req.body?.ompServiceTier;
+    if (ompServiceTier !== undefined &&
+        (requestProvider !== 'omp' || !['none', 'priority', 'ultrafast'].includes(ompServiceTier))) {
+      return res.status(400).json({ error: 'Invalid OMP service tier' });
+    }
 
     const MAX_INSTRUCTIONS_LENGTH = 5000;
     let requestInstructions = rawInstructions?.trim() || null;
@@ -2324,6 +2329,7 @@ router.post('/api/pr/:owner/:repo/:number/analyses', async (req, res) => {
     const providerLoadSkills = appConfig.providers?.[provider]?.load_skills;
     const loadSkills = resolveLoadSkills(appConfig, repository, fetchedRepoSettings, providerLoadSkills);
     const providerOverrides = { load_skills: loadSkills };
+    if (ompServiceTier) providerOverrides.ompServiceTier = ompServiceTier;
 
     // Check if selected provider is an executable provider (external tool)
     const ProviderClass = getProviderClass(provider);

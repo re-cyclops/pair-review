@@ -161,6 +161,16 @@ describe('Repo default-council parity in plain Analyze routes', () => {
         [prNumber, repository, 'Test PR']);
     });
 
+    it('passes only valid OMP service tiers to the selected reviewer', async () => {
+      const launch = ompServiceTier => request(server)
+        .post(`/api/pr/${owner}/${repo}/${prNumber}/analyses`)
+        .send({ provider: 'omp', model: 'openai-codex/gpt-6.2-sol:low', ompServiceTier });
+      expect((await launch('turbo')).status).toBe(400);
+      expect(analyzeSpy).not.toHaveBeenCalled();
+      expect((await launch('priority')).status).toBe(200);
+      expect(analyzeSpy.mock.contexts[0].providerOverrides.ompServiceTier).toBe('priority');
+    });
+
     it('(a) repo WITHOUT default_council_id → runs single-provider, no council dispatch', async () => {
       const response = await request(server)
         .post(`/api/pr/${owner}/${repo}/${prNumber}/analyses`)

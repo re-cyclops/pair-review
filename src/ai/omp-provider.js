@@ -224,7 +224,15 @@ class OmpProvider extends PiStyleProvider {
    */
   _resolveCliModelArgs(modelId) {
     // Live full selectors denote the native model, not a Pair Review alias.
-    if (this.singleModel && modelId?.includes('/')) return ['--model', modelId];
+    if (this.singleModel && modelId?.includes('/')) {
+      const args = ['--model', modelId];
+      if (modelId.startsWith('openai-codex/')) {
+        const tier = this.configOverrides.ompServiceTier ||
+          (modelId.split(':')[0] === 'openai-codex/gpt-6.2-sol' ? 'ultrafast' : null);
+        if (tier) args.push(`--service-tier=${tier}`);
+      }
+      return args;
+    }
     const builtIn = OMP_MODELS.find(m => m.id === modelId);
     const configModel = this.configOverrides?.models?.find(m => m.id === modelId);
     // Shared cli_model ladder (config model > built-in > id); see provider.js.

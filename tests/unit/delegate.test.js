@@ -195,6 +195,18 @@ describe('buildLaunchRequest (endpoint + instruction-parity mapping)', () => {
 });
 
 describe('runDelegatedAnalysis — happy paths', () => {
+  it('sends speed only with the current OMP PR request', () => {
+    vi.stubEnv('PAIR_REVIEW_OMP_TIER', 'priority');
+    try {
+      const launch = provider => buildLaunchRequest('http://localhost', 'pr',
+        { owner: 'a', repo: 'b', number: 1 }, { type: 'single', provider, model: 'm' }, null);
+      expect(launch('omp').body.ompServiceTier).toBe('priority');
+      expect(launch('claude').body).not.toHaveProperty('ompServiceTier');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('local council: sets up, polls, launches council, waits, returns runId', async () => {
     const fetch = vi.fn(async (url, opts) => {
       const method = opts?.method || 'GET';

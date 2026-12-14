@@ -424,6 +424,8 @@ function buildLaunchRequest(baseUrl, mode, target, reviewConfig, customInstructi
     body: {
       provider: reviewConfig.provider,
       model: reviewConfig.model,
+      ...(mode === 'pr' && reviewConfig.provider === 'omp' && process.env.PAIR_REVIEW_OMP_TIER
+        ? { ompServiceTier: process.env.PAIR_REVIEW_OMP_TIER } : {}),
       customInstructions,
     },
   };

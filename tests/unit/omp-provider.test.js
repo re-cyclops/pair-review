@@ -122,6 +122,16 @@ describe('OmpProvider', () => {
       expect(extraction[extraction.indexOf('--model') + 1]).toBe(model);
     });
 
+    it('keeps the requested Codex speed for analysis and extraction', () => {
+      process.env.PAIR_REVIEW_OMP_SINGLE_MODEL = '1';
+      const model = 'openai-codex/gpt-6.2-sol:low';
+      const provider = new OmpProvider(model, { ompServiceTier: 'none' });
+      expect(provider.baseArgs).toContain('--service-tier=none');
+      expect(provider.getExtractionConfig(model).args).toContain('--service-tier=none');
+      expect(new OmpProvider(model).baseArgs).toContain('--service-tier=ultrafast');
+      expect(new OmpProvider('vendor/other').baseArgs.join(' ')).not.toContain('--service-tier');
+    });
+
     it('should use default omp command', () => {
       const provider = new OmpProvider('default');
       expect(provider.cliCmd).toBe('omp');
